@@ -12,7 +12,11 @@ namespace ZanburakVideoProcessor.Services;
 public sealed class ProbeResult
 {
     public int Duration { get; init; }
-    public int Height { get; init; }
+    public int Width { get; init; } = 1920;
+    public int Height { get; init; } = 1080;
+    public double Fps { get; init; } = 30.0;
+    public string Codec { get; init; } = "H.264";
+    public long FileSizeBytes { get; init; }
     public int? BitrateKbps { get; init; }
 }
 
@@ -20,6 +24,7 @@ public sealed class FfmpegEncoder
 {
     private readonly FfmpegLocator _locator;
     private string _encoder = "libx264";
+    public double LastReportedFps { get; private set; } = 0;
 
     public FfmpegEncoder(FfmpegLocator locator)
     {
@@ -56,25 +61,160 @@ public sealed class FfmpegEncoder
             duration = (int)Math.Round(dur);
         }
 
-        var height = 720;
+        var width = 1920;
+        var height = 1080;
+        var codec = "H.264";
+        double fps = 30.0;
         int? bitrate = null;
         if (doc.RootElement.TryGetProperty("streams", out var streams))
         {
+            JsonElement? primaryStream = null;
+            var maxPixels = 0;
+
             foreach (var stream in streams.EnumerateArray())
             {
                 if (stream.TryGetProperty("codec_type", out var type) && type.GetString() == "video")
                 {
-                    if (stream.TryGetProperty("height", out var h)) height = h.GetInt32();
-                    if (stream.TryGetProperty("bit_rate", out var br) && int.TryParse(br.GetString(), out var b))
+                    bool isAttachedPic = false;
+                    if (stream.TryGetProperty("disposition", out var disp) && disp.TryGetProperty("attached_pic", out var ap) && ap.GetInt32() == 1)
                     {
-                        bitrate = (int)Math.Round(b / 1000.0);
+                        isAttachedPic = true;
                     }
-                    break;
+                    if (stream.TryGetProperty("codec_name", out var cnVal) && (cnVal.GetString() == "mjpeg" || cnVal.GetString() == "png") && isAttachedPic)
+                    {
+                        continue;
+                    }
+
+                    var wVal = 0;
+                    var hVal = 0;
+                    if (stream.TryGetProperty("width", out var wEl)) wVal = wEl.GetInt32();
+                    if (stream.TryGetProperty("height", out var hEl)) hVal = hEl.GetInt32();
+                    var pixels = wVal * hVal;
+
+                    if (primaryStream == null || (!isAttachedPic && pixels > maxPixels))
+                    {
+                        primaryStream = stream;
+                        maxPixels = pixels;
+                    }
+                }
+            }
+
+            if (primaryStream.HasValue)
+            {
+                var stream = primaryStream.Value;
+                if (stream.TryGetProperty("width", out var w)) width = w.GetInt32();
+                if (stream.TryGetProperty("height", out var h)) height = h.GetInt32();
+                if (stream.TryGetProperty("codec_name", out var cn)) codec = cn.GetString()?.ToUpperInvariant() ?? "H.264";
+                if (stream.TryGetProperty("r_frame_rate", out var rfr))
+                {
+                    var parts = rfr.GetString()?.Split('/');
+                    if (parts != null && parts.Length == 2 && double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var num) && double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var den) && den > 0)
+                    {
+                        fps = Math.Round(num / den, 1);
+                    }
+                }
+                if (stream.TryGetProperty("bit_rate", out var br) && int.TryParse(br.GetString(), out var b))
+                {
+                    bitrate = (int)Math.Round(b / 1000.0);
+                }
+                if (duration <= 0 && stream.TryGetProperty("duration", out var sDurEl) && double.TryParse(sDurEl.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var sDur))
+                {
+                    duration = (int)Math.Round(sDur);
                 }
             }
         }
 
-        return new ProbeResult { Duration = Math.Max(0, duration), Height = Math.Max(144, height), BitrateKbps = bitrate };
+        long fileSizeBytes = 0;
+        try { if (File.Exists(input)) fileSizeBytes = new FileInfo(input).Length; } catch { }
+
+        if ((bitrate == null || bitrate <= 0) && fileSizeBytes > 0 && duration > 0)
+        {
+            bitrate = (int)Math.Round((fileSizeBytes * 8.0) / (duration * 1000.0));
+        }
+
+        return new ProbeResult
+        {
+            Duration = Math.Max(0, duration),
+            Width = Math.Max(1, width),
+            Height = Math.Max(144, height),
+            Fps = fps > 0 ? fps : 30.0,
+            Codec = codec,
+            FileSizeBytes = fileSizeBytes,
+            BitrateKbps = bitrate
+        };
+    }
+
+    public async Task<string?> ExtractFrameAsync(string input, string outputPath, double atSeconds = 1.0, CancellationToken ct = default)
+    {
+        try
+        {
+            var args = new List<string>
+            {
+                "-hide_banner", "-v", "error",
+                "-ss", atSeconds.ToString("0.##", CultureInfo.InvariantCulture),
+                "-i", input,
+                "-frames:v", "1",
+                "-update", "1",
+                "-q:v", "2",
+                "-y",
+                outputPath,
+            };
+            var code = await RunAsync(_locator.FfmpegPath, args, null, TimeSpan.FromSeconds(15), ct);
+            return (code == 0 && File.Exists(outputPath)) ? outputPath : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public async Task<string?> ExtractThumbnailAsync(string input, string outputPath, double atSeconds, int width = 160, int height = 90, CancellationToken ct = default)
+    {
+        try
+        {
+            var args = new List<string>
+            {
+                "-hide_banner", "-v", "error",
+                "-ss", atSeconds.ToString("0.##", CultureInfo.InvariantCulture),
+                "-noaccurate_seek",
+                "-i", input,
+                "-frames:v", "1",
+                "-vf", $"scale={width}:{height}",
+                "-q:v", "5",
+                "-y",
+                outputPath,
+            };
+            var code = await RunAsync(_locator.FfmpegPath, args, null, TimeSpan.FromSeconds(5), ct);
+            return (code == 0 && File.Exists(outputPath)) ? outputPath : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public async Task<bool> GenerateThumbnailGalleryAsync(string input, string outputPattern, double intervalSeconds, int width = 160, int height = 90, CancellationToken ct = default)
+    {
+        try
+        {
+            var fpsStr = intervalSeconds > 0 ? $"fps=1/{(int)intervalSeconds}" : "fps=1";
+            var args = new List<string>
+            {
+                "-hide_banner", "-v", "error",
+                "-threads", "2",
+                "-i", input,
+                "-vf", $"{fpsStr},scale={width}:{height}",
+                "-q:v", "5",
+                "-y",
+                outputPattern,
+            };
+            var code = await RunAsync(_locator.FfmpegPath, args, null, TimeSpan.FromMinutes(5), ct);
+            return code == 0;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public async Task DetectEncoderAsync(CancellationToken ct)
@@ -95,7 +235,7 @@ public sealed class FfmpegEncoder
         }
     }
 
-    public async Task EncodeAsync(
+    public async Task<Dictionary<int, string>> EncodeAsync(
         string input,
         string workDir,
         TaskPayload task,
@@ -106,54 +246,136 @@ public sealed class FfmpegEncoder
     {
         var outputs = task.Outputs.Count > 0 ? task.Outputs : new List<string> { "stream" };
         var sourceHeight = probe.Height;
-        // Encode exactly the rungs the admin picked for each output. The backend
-        // already resolved fallbacks; inventing defaults here would produce files
-        // the site was never told to publish.
-        var streamQs = NormalizeQualities(sourceHeight, task.StreamQualities);
-        var downloadQs = NormalizeQualities(sourceHeight, task.DownloadQualities);
+        var sourceWidth = probe.Width;
+
+        var streamQs = outputs.Contains("stream") || outputs.Contains("trailer")
+            ? NormalizeQualities(sourceHeight, sourceWidth, task.StreamQualities)
+            : new List<int>();
+
+        var downloadQs = outputs.Contains("download")
+            ? NormalizeQualities(sourceHeight, sourceWidth, task.DownloadQualities)
+            : new List<int>();
+
         var duration = probe.Duration > 0 ? probe.Duration : task.Raw.Duration;
 
-        if (outputs.Contains("stream"))
+        var allQualities = streamQs.Union(downloadQs).Distinct().OrderByDescending(q => q).ToList();
+        if (allQualities.Count == 0)
         {
-            if (streamQs.Count == 0)
+            if (outputs.Contains("stream") || outputs.Contains("trailer"))
             {
-                throw new InvalidOperationException("برای استریم هیچ کیفیتی انتخاب نشده است.");
+                streamQs = NormalizeQualities(sourceHeight, sourceWidth, new List<int> { 720, 480 });
+                allQualities = new List<int>(streamQs);
             }
-            await EncodeHlsAsync(input, Path.Combine(workDir, "stream"), streamQs, probe, task, watermarkImage, encrypted: true, duration, progress, 0.05, 0.70, ct);
+            if (outputs.Contains("download") && downloadQs.Count == 0)
+            {
+                downloadQs = NormalizeQualities(sourceHeight, sourceWidth, new List<int> { 720, 480 });
+                allQualities = allQualities.Union(downloadQs).Distinct().OrderByDescending(q => q).ToList();
+            }
         }
 
+        var workRoot = Path.GetDirectoryName(workDir) ?? workDir;
+        var renderedDir = Path.Combine(workRoot, "rendered");
+        Directory.CreateDirectory(renderedDir);
+
+        var renderedVideos = new Dictionary<int, string>();
+
+        // Step 1: Render MP4 for each required quality (unified pass with watermark & encoder)
+        var totalCount = Math.Max(1, allQualities.Count);
+        for (var i = 0; i < allQualities.Count; i++)
+        {
+            var q = allQualities[i];
+            var (w, h) = Dim(task, q);
+            var vBit = CapBitrate(Bitrate(task, q), q, sourceHeight, probe.BitrateKbps);
+            var aBit = AudioBitrate(task, q);
+
+            var qDir = Path.Combine(renderedDir, $"{q}p");
+            Directory.CreateDirectory(qDir);
+            var mp4Path = Path.Combine(qDir, $"video-{q}p.mp4");
+
+            var args = new List<string>
+            {
+                "-hide_banner", "-y", "-i", input,
+                "-vf", BuildFilter(w, h, task.Watermark, watermarkImage),
+                "-c:v", _encoder,
+            };
+            args.AddRange(EncoderParams(task, q, vBit));
+            args.AddRange(new[]
+            {
+                "-b:v", vBit + "k",
+                "-c:a", "aac",
+                "-b:a", aBit + "k",
+                "-movflags", "+faststart",
+                mp4Path,
+            });
+
+            var startFrac = 0.05 + ((double)i / totalCount) * 0.70;
+            var span = (1.0 / totalCount) * 0.70;
+            await RunFfmpegWithProgress(args, duration, p => progress?.Report(startFrac + (p / 100.0) * span), ct);
+
+            if (!File.Exists(mp4Path))
+            {
+                throw new InvalidOperationException($"خروجی ویدیو با کیفیت {q}p ساخته نشد.");
+            }
+
+            renderedVideos[q] = mp4Path;
+        }
+
+        // Step 2: If download output is requested, copy into workDir/download/{q}p/
+        if (outputs.Contains("download"))
+        {
+            var dlDir = Path.Combine(workDir, "download");
+            Directory.CreateDirectory(dlDir);
+            foreach (var q in downloadQs)
+            {
+                if (renderedVideos.TryGetValue(q, out var srcMp4))
+                {
+                    var targetDir = Path.Combine(dlDir, $"{q}p");
+                    Directory.CreateDirectory(targetDir);
+                    var targetFile = Path.Combine(targetDir, $"video-{q}p.mp4");
+                    File.Copy(srcMp4, targetFile, true);
+                }
+            }
+        }
+
+        // Step 3: If stream output is requested, generate encrypted HLS with -c copy
+        if (outputs.Contains("stream"))
+        {
+            await GenerateHlsFromMp4sAsync(renderedVideos, Path.Combine(workDir, "stream"), streamQs, task, encrypted: true, ct);
+        }
+
+        // Step 4: If trailer output is requested
         if (outputs.Contains("trailer"))
         {
             var trailerQs = streamQs.Count > 0 ? streamQs : downloadQs;
-            if (trailerQs.Count == 0)
-            {
-                throw new InvalidOperationException("برای تریلر هیچ کیفیتی انتخاب نشده است.");
-            }
-            await EncodeHlsAsync(input, Path.Combine(workDir, "trailer"), trailerQs, probe, task, watermarkImage, encrypted: false, duration, progress, 0.05, 0.70, ct);
+            await GenerateHlsFromMp4sAsync(renderedVideos, Path.Combine(workDir, "trailer"), trailerQs, task, encrypted: false, ct);
         }
 
-        if (outputs.Contains("download"))
+        // Step 5: If scrubbing thumbnails are enabled, generate gallery
+        if (task.ThumbnailsEnabled)
         {
-            if (downloadQs.Count == 0)
+            var targetFolder = outputs.Contains("trailer") && !outputs.Contains("stream") ? "trailer" : "stream";
+            try
             {
-                throw new InvalidOperationException("برای دانلود هیچ کیفیتی انتخاب نشده است.");
+                var thumbDir = Path.Combine(workDir, targetFolder, "thumbnails");
+                Directory.CreateDirectory(thumbDir);
+                await GenerateThumbnailGalleryAsync(input, Path.Combine(thumbDir, "thumb_%04d.jpg"), 5.0, 160, 90, ct);
             }
-            await EncodeDownloadsAsync(input, Path.Combine(workDir, "download"), downloadQs, probe, task, watermarkImage, duration, progress, 0.70, 0.95, ct);
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Thumbnails generation skipped: {ex.Message}");
+            }
         }
+
+        progress?.Report(0.80);
+        return renderedVideos;
     }
 
-    private async Task EncodeHlsAsync(
-        string input,
+    private async Task GenerateHlsFromMp4sAsync(
+        Dictionary<int, string> mp4s,
         string outDir,
         List<int> qualities,
-        ProbeResult probe,
         TaskPayload task,
-        string? watermarkImage,
         bool encrypted,
-        int duration,
-        IProgress<double>? progress,
-        double startFrac,
-        double endFrac,
         CancellationToken ct)
     {
         Directory.CreateDirectory(outDir);
@@ -177,31 +399,26 @@ public sealed class FfmpegEncoder
         var segment = Math.Max(2, task.HlsSegmentLength);
         var master = new StringBuilder();
         master.AppendLine("#EXTM3U");
-        var count = Math.Max(1, qualities.Count);
+
         for (var i = 0; i < qualities.Count; i++)
         {
             var q = qualities[i];
+            if (!mp4s.TryGetValue(q, out var mp4Path) || !File.Exists(mp4Path)) continue;
+
             var (w, h) = Dim(task, q);
-            var vBit = CapBitrate(Bitrate(task, q), probe.BitrateKbps);
-            var aBit = AudioBitrate(task, q);
+            var vBit = Bitrate(task, q);
             var playlist = $"playlist_{i}_{vBit}.m3u8";
             var segments = $"playlist_{i}_{vBit}_%05d.ts";
+
             var args = new List<string>
             {
-                "-hide_banner", "-y", "-i", input,
-                "-vf", BuildFilter(w, h, task.Watermark, watermarkImage),
-                "-c:v", _encoder,
-            };
-            args.AddRange(EncoderParams(task, q, vBit));
-            args.AddRange(new[]
-            {
-                "-b:v", vBit + "k",
-                "-c:a", "aac",
-                "-b:a", aBit + "k",
+                "-hide_banner", "-y", "-i", mp4Path,
+                "-c", "copy",
                 "-hls_playlist_type", "vod",
                 "-hls_time", segment.ToString(CultureInfo.InvariantCulture),
                 "-hls_segment_filename", Path.Combine(outDir, segments),
-            });
+            };
+
             if (keyInfo != null)
             {
                 args.AddRange(new[] { "-hls_key_info_file", keyInfo, "-hls_flags", "independent_segments+periodic_rekey" });
@@ -212,8 +429,7 @@ public sealed class FfmpegEncoder
             }
 
             args.Add(Path.Combine(outDir, playlist));
-            var mapped = startFrac + ((i + 1.0) / count) * (endFrac - startFrac);
-            await RunFfmpegWithProgress(args, duration, p => progress?.Report(startFrac + (p / 100.0) * ((mapped - startFrac))), ct);
+            await RunFfmpegWithProgress(args, 0, _ => { }, ct);
 
             RewriteKeyUris(Path.Combine(outDir, playlist), keyName);
             master.AppendLine($"#EXT-X-STREAM-INF:BANDWIDTH={vBit * 1000},RESOLUTION={w}x{h},CODECS=\"avc1.42c01f,mp4a.40.2\"");
@@ -222,57 +438,10 @@ public sealed class FfmpegEncoder
 
         master.AppendLine("#EXT-X-ENDLIST");
         await File.WriteAllTextAsync(Path.Combine(outDir, "playlist.m3u8"), master.ToString(), ct);
+
         if (keyInfo != null && File.Exists(keyInfo))
         {
             File.Delete(keyInfo);
-        }
-    }
-
-    private async Task EncodeDownloadsAsync(
-        string input,
-        string outDir,
-        List<int> qualities,
-        ProbeResult probe,
-        TaskPayload task,
-        string? watermarkImage,
-        int duration,
-        IProgress<double>? progress,
-        double startFrac,
-        double endFrac,
-        CancellationToken ct)
-    {
-        Directory.CreateDirectory(outDir);
-        var count = Math.Max(1, qualities.Count);
-        for (var i = 0; i < qualities.Count; i++)
-        {
-            var q = qualities[i];
-            var (w, h) = Dim(task, q);
-            var vBit = CapBitrate(Bitrate(task, q), probe.BitrateKbps);
-            var aBit = AudioBitrate(task, q);
-            var dir = Path.Combine(outDir, $"{q}p");
-            Directory.CreateDirectory(dir);
-            var output = Path.Combine(dir, $"video-{q}p.mp4");
-            var args = new List<string>
-            {
-                "-hide_banner", "-y", "-i", input,
-                "-vf", BuildFilter(w, h, task.Watermark, watermarkImage),
-                "-c:v", _encoder,
-            };
-            args.AddRange(EncoderParams(task, q, vBit));
-            args.AddRange(new[]
-            {
-                "-b:v", vBit + "k",
-                "-c:a", "aac",
-                "-b:a", aBit + "k",
-                "-movflags", "+faststart",
-                output,
-            });
-            var span = (endFrac - startFrac) / count;
-            await RunFfmpegWithProgress(args, duration, p => progress?.Report(startFrac + (i * span) + (p / 100.0) * span), ct);
-            if (!File.Exists(output))
-            {
-                throw new InvalidOperationException($"خروجی دانلود {q}p ساخته نشد.");
-            }
         }
     }
 
@@ -293,6 +462,11 @@ public sealed class FfmpegEncoder
         {
             if (e.Data == null) return;
             err.AppendLine(e.Data);
+            var fpsM = Regex.Match(e.Data, @"fps=\s*(\d+(?:\.\d+)?)");
+            if (fpsM.Success && double.TryParse(fpsM.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var fpsVal))
+            {
+                LastReportedFps = fpsVal;
+            }
             var m = Regex.Match(e.Data, @"time=(\d+):(\d+):(\d+(?:\.\d+)?)");
             if (m.Success && duration > 0)
             {
@@ -366,18 +540,20 @@ public sealed class FfmpegEncoder
             return $"scale={width}:{height}";
         }
 
-        var margin = Math.Max(18, (int)Math.Round(Math.Min(width, height) * 0.035));
+        var scaleRatio = height / 720.0;
+        var margin = Math.Max(2, (int)Math.Round(height * 0.03));
         if (wm.Type == "image" && !string.IsNullOrWhiteSpace(imagePath) && File.Exists(imagePath))
         {
             var path = imagePath.Replace('\\', '/').Replace(":", "\\:").Replace("'", "\\'");
             var (ox, oy) = OverlayXy(wm.Position, margin);
-            var wmW = Math.Max(24, (int)Math.Round(width * wm.ImageScale));
+            var wmW = Math.Max(16, (int)Math.Round(width * wm.ImageScale));
             wmW -= wmW % 2;
             return $"[in]scale={width}:{height}[bg];movie='{path}',scale={wmW}:-1,format=rgba,colorchannelmixer=aa={wm.Opacity:0.00}[wm];[bg][wm]overlay={ox}:{oy}[out]";
         }
 
         var font = ResolveFont(wm.Font).Replace('\\', '/').Replace(":", "\\:");
-        var fontSize = Math.Max(14, (int)Math.Round(wm.FontSize * (height / 720.0)));
+        var baseFontSize = wm.FontSize > 0 ? wm.FontSize : 24;
+        var fontSize = Math.Max(7, (int)Math.Round(baseFontSize * scaleRatio));
         var (x, y) = DrawTextXy(wm.Position, margin);
         var text = EscapeDrawText(wm.Text);
         var parts = new List<string>
@@ -391,7 +567,8 @@ public sealed class FfmpegEncoder
         };
         if (wm.BorderEnabled && wm.BorderWidth > 0)
         {
-            parts.Add("borderw=" + wm.BorderWidth);
+            var borderW = Math.Max(1, (int)Math.Round(wm.BorderWidth * scaleRatio));
+            parts.Add("borderw=" + borderW);
             parts.Add("bordercolor=" + FfmpegColor(wm.BorderColor, Math.Min(1, wm.Opacity + 0.1)));
         }
         else
@@ -401,7 +578,7 @@ public sealed class FfmpegEncoder
 
         if (wm.BgEnabled)
         {
-            var pad = Math.Max(0, (int)Math.Round(wm.BgPadding * (height / 720.0)));
+            var pad = Math.Max(1, (int)Math.Round((wm.BgPadding > 0 ? wm.BgPadding : 8) * scaleRatio));
             parts.Add("box=1");
             parts.Add("boxborderw=" + pad);
             parts.Add("boxcolor=" + FfmpegColor(wm.BgColor, wm.BgOpacity * wm.Opacity));
@@ -412,8 +589,15 @@ public sealed class FfmpegEncoder
 
     private static string ResolveFont(string key)
     {
+        var yekanFont = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Assets", "Fonts", "YekanBakhRegular.ttf");
+        var yekanBold = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Assets", "Fonts", "YekanBakhBold.ttf");
         var map = new Dictionary<string, string>
         {
+            ["yekan"] = yekanFont,
+            ["yekanbakh"] = yekanFont,
+            ["yekan-bakh"] = yekanFont,
+            ["yekan-bold"] = yekanBold,
+            ["yekanbakhbold"] = yekanBold,
             ["tahoma"] = @"C:\Windows\Fonts\tahoma.ttf",
             ["tahoma-bold"] = @"C:\Windows\Fonts\tahomabd.ttf",
             ["arial"] = @"C:\Windows\Fonts\arial.ttf",
@@ -421,7 +605,7 @@ public sealed class FfmpegEncoder
             ["segoe"] = @"C:\Windows\Fonts\segoeui.ttf",
             ["segoe-bold"] = @"C:\Windows\Fonts\segoeuib.ttf",
         };
-        foreach (var path in new[] { map.GetValueOrDefault(key), @"C:\Windows\Fonts\tahoma.ttf", @"C:\Windows\Fonts\arial.ttf" })
+        foreach (var path in new[] { map.GetValueOrDefault(key?.ToLowerInvariant() ?? ""), yekanFont, @"C:\Windows\Fonts\tahoma.ttf", @"C:\Windows\Fonts\arial.ttf" })
         {
             if (!string.IsNullOrWhiteSpace(path) && File.Exists(path)) return path;
         }
@@ -431,7 +615,7 @@ public sealed class FfmpegEncoder
 
     private static (string x, string y) DrawTextXy(string position, int margin)
     {
-        var m = Math.Max(8, margin).ToString();
+        var m = Math.Max(1, margin).ToString();
         return position switch
         {
             "top-left" => (m, m),
@@ -444,7 +628,7 @@ public sealed class FfmpegEncoder
 
     private static (string x, string y) OverlayXy(string position, int margin)
     {
-        var m = Math.Max(8, margin).ToString();
+        var m = Math.Max(1, margin).ToString();
         return position switch
         {
             "top-left" => (m, m),
@@ -473,14 +657,32 @@ public sealed class FfmpegEncoder
         File.WriteAllText(playlistPath, text);
     }
 
-    private static List<int> NormalizeQualities(int sourceHeight, List<int> requested)
+    private static List<int> NormalizeQualities(int sourceHeight, int sourceWidth, List<int> requested)
     {
         var ladder = new[] { 1080, 720, 480, 360, 240, 144 };
-        return requested
-            .Where(q => ladder.Contains(q) && q <= sourceHeight)
-            .Distinct()
-            .OrderByDescending(q => q)
-            .ToList();
+        var valid = requested.Where(ladder.Contains).Distinct().ToList();
+
+        var effectiveHeight = sourceHeight;
+        if (sourceWidth >= 1900 || sourceHeight >= 1000)
+        {
+            effectiveHeight = Math.Max(effectiveHeight, 1080);
+        }
+        else if (sourceWidth >= 1200 || sourceHeight >= 700)
+        {
+            effectiveHeight = Math.Max(effectiveHeight, 720);
+        }
+        else if (sourceWidth > 0)
+        {
+            var aspectH = (int)Math.Round((sourceWidth * 9.0) / 16.0);
+            effectiveHeight = Math.Max(effectiveHeight, aspectH);
+        }
+
+        if (effectiveHeight > 0)
+        {
+            var filtered = valid.Where(q => q <= effectiveHeight).OrderByDescending(q => q).ToList();
+            if (filtered.Count > 0) return filtered;
+        }
+        return valid.OrderByDescending(q => q).ToList();
     }
 
     private static (int w, int h) Dim(TaskPayload task, int q)
@@ -515,9 +717,14 @@ public sealed class FfmpegEncoder
         return q switch { 1080 => 20, 720 => 21, 480 => 23, _ => 24 };
     }
 
-    private static int CapBitrate(int target, int? source)
+    private static int CapBitrate(int target, int quality, int sourceHeight, int? sourceBitrateKbps)
     {
-        if (source is > 0 && target > source.Value) return (int)Math.Floor(source.Value * 0.95);
+        if (sourceBitrateKbps is > 0)
+        {
+            var ratio = Math.Min(1.0, (double)quality / Math.Max(144, sourceHeight));
+            var scaledMax = (int)Math.Round(sourceBitrateKbps.Value * Math.Pow(ratio, 1.2));
+            return Math.Min(target, Math.Max(100, scaledMax));
+        }
         return target;
     }
 

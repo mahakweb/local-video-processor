@@ -1,6 +1,61 @@
-bin/
-obj/
+# ==========================================
+# Build & Compilation Outputs
+# ==========================================
+[Bb]in/
+[Oo]bj/
+[Ll]og/
+[Ll]ogs/
 publish/
+publish_latest/
+dist/
+installer/Output/
+[Tt]est[Rr]esults/
+
+# ==========================================
+# Local SDK, Runtimes & Packages Cache
+# ==========================================
 .dotnet/
+.dotnet_home/
 .dotnet-sdk.zip
+.nuget/
+nuget/
+packages/
+*.nupkg
+*.snupkg
+**/NuGet/Migrations/
+
+# ==========================================
+# Compressed Archives & Installers
+# ==========================================
+*.zip
+*.tar.gz
+*.7z
+
+# ==========================================
+# Visual Studio & IDE Configuration
+# ==========================================
+.vs/
+.vscode/
+.idea/
 *.user
+*.userosscache
+*.suo
+*.userprefs
+*.sln.docstates
+
+# ==========================================
+# Temporary & Diagnostic Files
+# ==========================================
+*.tmp
+*.temp
+*.log
+*.dmp
+crash_dump*
+
+# ==========================================
+# OS Generated Files
+# ==========================================
+Thumbs.db
+[Dd]esktop.ini
+.DS_Store
+$RECYCLE.BIN/

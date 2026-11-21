@@ -180,8 +180,17 @@ public sealed class BackendClient : IDisposable
             return;
         }
 
-        using var res = await _http.GetAsync(task.WatermarkImageUrl, ct);
-        res.EnsureSuccessStatusCode();
+        using var req = new HttpRequestMessage(HttpMethod.Get, task.WatermarkImageUrl);
+        if (!string.IsNullOrWhiteSpace(task.AccessToken))
+        {
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", task.AccessToken);
+        }
+        using var res = await _http.SendAsync(req, ct);
+        if (!res.IsSuccessStatusCode)
+        {
+            var body = await res.Content.ReadAsStringAsync(ct);
+            throw new InvalidOperationException(ExtractMessage(body, $"دانلود تصویر واترمارک ناموفق بود (کد {(int)res.StatusCode})."));
+        }
         await using var fs = File.Create(destPath);
         await res.Content.CopyToAsync(fs, ct);
     }
@@ -225,6 +234,156 @@ public sealed class BackendClient : IDisposable
         }
     }
 
+    public async Task UploadRawAsync(
+        TaskPayload task,
+        string filePath,
+        IProgress<(long sent, long total)> progress,
+        CancellationToken ct)
+    {
+        const int chunkSize = 8 * 1024 * 1024;
+        var info = new FileInfo(filePath);
+        var totalChunks = (int)Math.Ceiling(info.Length / (double)chunkSize);
+        if (totalChunks < 1) totalChunks = 1;
+
+        var startUrl = string.IsNullOrWhiteSpace(task.RawStartUrl)
+            ? $"{task.ApiBaseUrl}/local-processor/raw/start"
+            : task.RawStartUrl;
+        var chunkUrl = string.IsNullOrWhiteSpace(task.RawChunkUrl)
+            ? $"{task.ApiBaseUrl}/local-processor/raw/chunk"
+            : task.RawChunkUrl;
+        var completeUrl = string.IsNullOrWhiteSpace(task.RawCompleteUrl)
+            ? $"{task.ApiBaseUrl}/local-processor/raw/complete"
+            : task.RawCompleteUrl;
+
+        // 1. raw/start -> get upload token
+        string uploadToken;
+        using (var startReq = new HttpRequestMessage(HttpMethod.Post, startUrl))
+        {
+            var payload = new Dictionary<string, object>
+            {
+                ["total_chunks"] = totalChunks,
+                ["size"] = info.Length,
+            };
+            startReq.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+            startReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", task.AccessToken);
+            using var startRes = await _http.SendAsync(startReq, ct);
+            var startBody = await startRes.Content.ReadAsStringAsync(ct);
+            if (!startRes.IsSuccessStatusCode)
+            {
+                throw new InvalidOperationException(ExtractMessage(startBody, "شروع آپلود ویدیوی خام ناموفق بود."));
+            }
+
+            using var doc = JsonDocument.Parse(startBody);
+            uploadToken = doc.RootElement.GetProperty("upload_token").GetString()
+                ?? throw new InvalidOperationException("توکن آپلود دریافت نشد.");
+            if (doc.RootElement.TryGetProperty("chunk_url", out var cu) && !string.IsNullOrWhiteSpace(cu.GetString()))
+            {
+                chunkUrl = cu.GetString()!;
+            }
+        }
+
+        // 2. Upload chunks with retry
+        long sent = 0;
+        await using var stream = File.OpenRead(filePath);
+        var buffer = new byte[chunkSize];
+        for (var i = 0; i < totalChunks; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var read = await stream.ReadAsync(buffer.AsMemory(0, chunkSize), ct);
+            var chunkBytes = new byte[read];
+            Array.Copy(buffer, chunkBytes, read);
+
+            var uploaded = false;
+            string lastError = "";
+            for (var attempt = 1; attempt <= 4 && !uploaded; attempt++)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    using var content = new MultipartFormDataContent();
+                    content.Add(new ByteArrayContent(chunkBytes), "chunk", $"raw-chunk-{i}.bin");
+                    content.Add(new StringContent(i.ToString()), "index");
+                    content.Add(new StringContent(uploadToken), "upload_token");
+
+                    using var req = new HttpRequestMessage(HttpMethod.Post, chunkUrl) { Content = content };
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", task.AccessToken);
+                    using var res = await _http.SendAsync(req, ct);
+                    var body = await res.Content.ReadAsStringAsync(ct);
+                    if (res.IsSuccessStatusCode)
+                    {
+                        uploaded = true;
+                    }
+                    else
+                    {
+                        lastError = ExtractMessage(body, $"آپلود بخش {i} ویدیوی خام ناموفق بود (کد {(int)res.StatusCode}).");
+                        if (attempt < 4) await Task.Delay(TimeSpan.FromSeconds(attempt * 1.5), ct);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    lastError = ex.Message;
+                    if (attempt < 4) await Task.Delay(TimeSpan.FromSeconds(attempt * 1.5), ct);
+                }
+            }
+
+            if (!uploaded)
+            {
+                throw new InvalidOperationException($"خطا در آپلود بخش {i} ویدیوی خام: {lastError}");
+            }
+
+            sent += read;
+            progress.Report((sent, info.Length));
+        }
+
+        // 3. raw/complete with retry
+        var rawCompleted = false;
+        string rawCompleteError = "";
+        for (var attempt = 1; attempt <= 4 && !rawCompleted; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                using var doneReq = new HttpRequestMessage(HttpMethod.Post, completeUrl);
+                var payload = new Dictionary<string, object>
+                {
+                    ["upload_token"] = uploadToken,
+                    ["total_chunks"] = totalChunks,
+                };
+                doneReq.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+                doneReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", task.AccessToken);
+                using var doneRes = await _http.SendAsync(doneReq, ct);
+                var doneBody = await doneRes.Content.ReadAsStringAsync(ct);
+                if (doneRes.IsSuccessStatusCode)
+                {
+                    rawCompleted = true;
+                }
+                else
+                {
+                    rawCompleteError = ExtractMessage(doneBody, "ثبت نهایی ویدیوی خام ناموفق بود.");
+                    if (attempt < 4) await Task.Delay(TimeSpan.FromSeconds(attempt * 1.5), ct);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                rawCompleteError = ex.Message;
+                if (attempt < 4) await Task.Delay(TimeSpan.FromSeconds(attempt * 1.5), ct);
+            }
+        }
+
+        if (!rawCompleted)
+        {
+            throw new InvalidOperationException($"ثبت نهایی ویدیوی خام ناموفق بود: {rawCompleteError}");
+        }
+    }
+
     public async Task UploadBundleAsync(
         TaskPayload task,
         string zipPath,
@@ -242,32 +401,91 @@ public sealed class BackendClient : IDisposable
         {
             ct.ThrowIfCancellationRequested();
             var read = await stream.ReadAsync(buffer.AsMemory(0, chunkSize), ct);
-            using var content = new MultipartFormDataContent();
-            content.Add(new ByteArrayContent(buffer, 0, read), "file", $"chunk-{i}.bin");
-            content.Add(new StringContent(i.ToString()), "chunkIndex");
-            content.Add(new StringContent(totalChunks.ToString()), "totalChunks");
-            using var req = new HttpRequestMessage(HttpMethod.Post, task.BundleUrl) { Content = content };
-            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", task.AccessToken);
-            using var res = await _http.SendAsync(req, ct);
-            var body = await res.Content.ReadAsStringAsync(ct);
-            if (!res.IsSuccessStatusCode)
+            var chunkBytes = new byte[read];
+            Array.Copy(buffer, chunkBytes, read);
+
+            var uploaded = false;
+            string lastError = "";
+            for (var attempt = 1; attempt <= 4 && !uploaded; attempt++)
             {
-                throw new InvalidOperationException(ExtractMessage(body, "آپلود خروجی ناموفق بود."));
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    using var content = new MultipartFormDataContent();
+                    content.Add(new ByteArrayContent(chunkBytes), "file", $"chunk-{i}.bin");
+                    content.Add(new StringContent(i.ToString()), "chunkIndex");
+                    content.Add(new StringContent(totalChunks.ToString()), "totalChunks");
+                    using var req = new HttpRequestMessage(HttpMethod.Post, task.BundleUrl) { Content = content };
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", task.AccessToken);
+                    using var res = await _http.SendAsync(req, ct);
+                    var body = await res.Content.ReadAsStringAsync(ct);
+                    if (res.IsSuccessStatusCode)
+                    {
+                        uploaded = true;
+                    }
+                    else
+                    {
+                        lastError = ExtractMessage(body, "آپلود خروجی ناموفق بود.");
+                        if (attempt < 4) await Task.Delay(TimeSpan.FromSeconds(attempt * 1.5), ct);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    lastError = ex.Message;
+                    if (attempt < 4) await Task.Delay(TimeSpan.FromSeconds(attempt * 1.5), ct);
+                }
+            }
+
+            if (!uploaded)
+            {
+                throw new InvalidOperationException($"آپلود بخش {i} از خروجی‌های استریم پس از چند بار تلاش ناموفق بود: {lastError}");
             }
 
             sent += read;
             progress.Report((sent, info.Length));
         }
 
-        using var complete = new MultipartFormDataContent();
-        complete.Add(new StringContent(totalChunks.ToString()), "totalChunks");
-        using var doneReq = new HttpRequestMessage(HttpMethod.Post, task.BundleCompleteUrl) { Content = complete };
-        doneReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", task.AccessToken);
-        using var doneRes = await _http.SendAsync(doneReq, ct);
-        var doneBody = await doneRes.Content.ReadAsStringAsync(ct);
-        if (!doneRes.IsSuccessStatusCode)
+        var bundleCompleted = false;
+        string bundleCompleteError = "";
+        for (var attempt = 1; attempt <= 4 && !bundleCompleted; attempt++)
         {
-            throw new InvalidOperationException(ExtractMessage(doneBody, "ثبت تکمیل آپلود ناموفق بود."));
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                using var complete = new MultipartFormDataContent();
+                complete.Add(new StringContent(totalChunks.ToString()), "totalChunks");
+                using var doneReq = new HttpRequestMessage(HttpMethod.Post, task.BundleCompleteUrl) { Content = complete };
+                doneReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", task.AccessToken);
+                using var doneRes = await _http.SendAsync(doneReq, ct);
+                var doneBody = await doneRes.Content.ReadAsStringAsync(ct);
+                if (doneRes.IsSuccessStatusCode)
+                {
+                    bundleCompleted = true;
+                }
+                else
+                {
+                    bundleCompleteError = ExtractMessage(doneBody, "ثبت تکمیل آپلود ناموفق بود.");
+                    if (attempt < 4) await Task.Delay(TimeSpan.FromSeconds(attempt * 1.5), ct);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                bundleCompleteError = ex.Message;
+                if (attempt < 4) await Task.Delay(TimeSpan.FromSeconds(attempt * 1.5), ct);
+            }
+        }
+
+        if (!bundleCompleted)
+        {
+            throw new InvalidOperationException($"ثبت تکمیل آپلود خروجی‌ها ناموفق بود: {bundleCompleteError}");
         }
     }
 

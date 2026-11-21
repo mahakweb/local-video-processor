@@ -20,4 +20,8 @@
     <None Include="..\..\tools\ffmpeg\README_FA.md" Link="tools\ffmpeg\README_FA.md" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\..\tools\ffmpeg\README_FA.md')" />
     <None Update="appsettings.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+  <ItemGroup>
+    <Resource Include="Assets\**" />
+    <None Update="Assets\**" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>
