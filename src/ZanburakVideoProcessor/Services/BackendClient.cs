@@ -240,6 +240,12 @@ public sealed class BackendClient : IDisposable
         IProgress<(long sent, long total)> progress,
         CancellationToken ct)
     {
+        if (!string.IsNullOrWhiteSpace(task.DirectRawUrl) && !string.IsNullOrWhiteSpace(task.DirectRawTarget))
+        {
+            await UploadRawDirectAsync(task, filePath, progress, ct);
+            return;
+        }
+
         const int chunkSize = 8 * 1024 * 1024;
         var info = new FileInfo(filePath);
         var totalChunks = (int)Math.Ceiling(info.Length / (double)chunkSize);
@@ -390,6 +396,12 @@ public sealed class BackendClient : IDisposable
         IProgress<(long sent, long total)> progress,
         CancellationToken ct)
     {
+        if (!string.IsNullOrWhiteSpace(task.DirectBundleUrl) && !string.IsNullOrWhiteSpace(task.DirectBundleTarget))
+        {
+            await UploadBundleDirectAsync(task, zipPath, progress, ct);
+            return;
+        }
+
         const int chunkSize = 8 * 1024 * 1024;
         var info = new FileInfo(zipPath);
         var totalChunks = (int)Math.Ceiling(info.Length / (double)chunkSize);
@@ -486,6 +498,250 @@ public sealed class BackendClient : IDisposable
         if (!bundleCompleted)
         {
             throw new InvalidOperationException($"ثبت تکمیل آپلود خروجی‌ها ناموفق بود: {bundleCompleteError}");
+        }
+    }
+
+    public async Task UploadRawDirectAsync(
+        TaskPayload task,
+        string filePath,
+        IProgress<(long sent, long total)> progress,
+        CancellationToken ct)
+    {
+        const int chunkSize = 8 * 1024 * 1024;
+        var info = new FileInfo(filePath);
+        var totalChunks = (int)Math.Ceiling(info.Length / (double)chunkSize);
+        if (totalChunks < 1) totalChunks = 1;
+
+        long sent = 0;
+        await using var stream = File.OpenRead(filePath);
+        var buffer = new byte[chunkSize];
+
+        for (var i = 0; i < totalChunks; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var read = await stream.ReadAsync(buffer.AsMemory(0, chunkSize), ct);
+            var chunkBytes = new byte[read];
+            Array.Copy(buffer, chunkBytes, read);
+
+            var uploaded = false;
+            string lastError = "";
+            for (var attempt = 1; attempt <= 4 && !uploaded; attempt++)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    using var content = new MultipartFormDataContent();
+                    content.Add(new StringContent(task.DirectRawTarget ?? ""), "target");
+                    content.Add(new StringContent(task.DirectRawTs ?? ""), "ts");
+                    content.Add(new StringContent(task.DirectRawSig ?? ""), "sig");
+                    content.Add(new StringContent(i.ToString()), "chunkIndex");
+                    content.Add(new StringContent(totalChunks.ToString()), "totalChunks");
+
+                    var fileContent = new ByteArrayContent(chunkBytes);
+                    fileContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+                    content.Add(fileContent, "file", $"raw-chunk-{i}.bin");
+
+                    using var req = new HttpRequestMessage(HttpMethod.Post, task.DirectRawUrl) { Content = content };
+                    using var res = await _http.SendAsync(req, ct);
+                    var body = await res.Content.ReadAsStringAsync(ct);
+                    if (res.IsSuccessStatusCode)
+                    {
+                        uploaded = true;
+                    }
+                    else
+                    {
+                        lastError = ExtractMessage(body, $"آپلود مستقیم بخش {i} ویدیوی خام به هاست ناموفق بود (کد {(int)res.StatusCode}).");
+                        if (attempt < 4) await Task.Delay(TimeSpan.FromSeconds(attempt * 1.5), ct);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    lastError = ex.Message;
+                    if (attempt < 4) await Task.Delay(TimeSpan.FromSeconds(attempt * 1.5), ct);
+                }
+            }
+
+            if (!uploaded)
+            {
+                throw new InvalidOperationException($"خطا در آپلود مستقیم بخش {i} ویدیوی خام: {lastError}");
+            }
+
+            sent += read;
+            progress.Report((sent, info.Length));
+        }
+
+        // Notify Laravel backend that direct upload is complete
+        var completeUrl = string.IsNullOrWhiteSpace(task.RawCompleteUrl)
+            ? $"{task.ApiBaseUrl}/local-processor/raw/complete"
+            : task.RawCompleteUrl;
+
+        var rawCompleted = false;
+        string rawCompleteError = "";
+        for (var attempt = 1; attempt <= 4 && !rawCompleted; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                using var doneReq = new HttpRequestMessage(HttpMethod.Post, completeUrl);
+                var payload = new Dictionary<string, object>
+                {
+                    ["direct"] = true,
+                    ["size"] = info.Length,
+                };
+                doneReq.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+                doneReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", task.AccessToken);
+                using var doneRes = await _http.SendAsync(doneReq, ct);
+                var doneBody = await doneRes.Content.ReadAsStringAsync(ct);
+                if (doneRes.IsSuccessStatusCode)
+                {
+                    rawCompleted = true;
+                }
+                else
+                {
+                    rawCompleteError = ExtractMessage(doneBody, "ثبت مستقیم ویدیوی خام در بک‌اند ناموفق بود.");
+                    if (attempt < 4) await Task.Delay(TimeSpan.FromSeconds(attempt * 1.5), ct);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                rawCompleteError = ex.Message;
+                if (attempt < 4) await Task.Delay(TimeSpan.FromSeconds(attempt * 1.5), ct);
+            }
+        }
+
+        if (!rawCompleted)
+        {
+            throw new InvalidOperationException($"ثبت مستقیم ویدیوی خام ناموفق بود: {rawCompleteError}");
+        }
+    }
+
+    public async Task UploadBundleDirectAsync(
+        TaskPayload task,
+        string zipPath,
+        IProgress<(long sent, long total)> progress,
+        CancellationToken ct)
+    {
+        const int chunkSize = 8 * 1024 * 1024;
+        var info = new FileInfo(zipPath);
+        var totalChunks = (int)Math.Ceiling(info.Length / (double)chunkSize);
+        if (totalChunks < 1) totalChunks = 1;
+
+        long sent = 0;
+        await using var stream = File.OpenRead(zipPath);
+        var buffer = new byte[chunkSize];
+
+        for (var i = 0; i < totalChunks; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var read = await stream.ReadAsync(buffer.AsMemory(0, chunkSize), ct);
+            var chunkBytes = new byte[read];
+            Array.Copy(buffer, chunkBytes, read);
+
+            var uploaded = false;
+            string lastError = "";
+            for (var attempt = 1; attempt <= 4 && !uploaded; attempt++)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    using var content = new MultipartFormDataContent();
+                    content.Add(new StringContent(task.DirectBundleTarget ?? "bundle"), "target");
+                    content.Add(new StringContent(task.DirectBundleTs ?? ""), "ts");
+                    content.Add(new StringContent(task.DirectBundleSig ?? ""), "sig");
+                    content.Add(new StringContent(i.ToString()), "chunkIndex");
+                    content.Add(new StringContent(totalChunks.ToString()), "totalChunks");
+
+                    var fileContent = new ByteArrayContent(chunkBytes);
+                    fileContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+                    content.Add(fileContent, "archive", $"bundle-chunk-{i}.bin");
+
+                    using var req = new HttpRequestMessage(HttpMethod.Post, task.DirectBundleUrl) { Content = content };
+                    using var res = await _http.SendAsync(req, ct);
+                    var body = await res.Content.ReadAsStringAsync(ct);
+                    if (res.IsSuccessStatusCode)
+                    {
+                        uploaded = true;
+                    }
+                    else
+                    {
+                        lastError = ExtractMessage(body, $"آپلود مستقیم خروجی استریم بخش {i} به هاست ناموفق بود (کد {(int)res.StatusCode}).");
+                        if (attempt < 4) await Task.Delay(TimeSpan.FromSeconds(attempt * 1.5), ct);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    lastError = ex.Message;
+                    if (attempt < 4) await Task.Delay(TimeSpan.FromSeconds(attempt * 1.5), ct);
+                }
+            }
+
+            if (!uploaded)
+            {
+                throw new InvalidOperationException($"خطا در آپلود مستقیم بخش {i} خروجی استریم به هاست: {lastError}");
+            }
+
+            sent += read;
+            progress.Report((sent, info.Length));
+        }
+
+        // Notify Laravel backend that bundle is uploaded & unpacked on host
+        var completeUrl = string.IsNullOrWhiteSpace(task.BundleCompleteUrl)
+            ? $"{task.ApiBaseUrl}/local-processor/bundle/complete"
+            : task.BundleCompleteUrl;
+
+        var bundleCompleted = false;
+        string bundleCompleteError = "";
+        for (var attempt = 1; attempt <= 4 && !bundleCompleted; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                using var doneReq = new HttpRequestMessage(HttpMethod.Post, completeUrl);
+                var payload = new Dictionary<string, object>
+                {
+                    ["direct"] = true,
+                    ["complete"] = true,
+                };
+                doneReq.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+                doneReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", task.AccessToken);
+                using var doneRes = await _http.SendAsync(doneReq, ct);
+                var doneBody = await doneRes.Content.ReadAsStringAsync(ct);
+                if (doneRes.IsSuccessStatusCode)
+                {
+                    bundleCompleted = true;
+                }
+                else
+                {
+                    bundleCompleteError = ExtractMessage(doneBody, "ثبت مستقیم بسته استریم در بک‌اند ناموفق بود.");
+                    if (attempt < 4) await Task.Delay(TimeSpan.FromSeconds(attempt * 1.5), ct);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                bundleCompleteError = ex.Message;
+                if (attempt < 4) await Task.Delay(TimeSpan.FromSeconds(attempt * 1.5), ct);
+            }
+        }
+
+        if (!bundleCompleted)
+        {
+            throw new InvalidOperationException($"ثبت مستقیم بسته استریم در بک‌اند ناموفق بود: {bundleCompleteError}");
         }
     }
 

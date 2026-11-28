@@ -1983,29 +1983,37 @@ public partial class MainWindow : Window
             var probe = encoder.Probe(localVideoPath);
 
             // Stage 1: Upload Raw Video
-            SetStepStatus(1, StepState.Running, 0);
-            SetActiveActivityLog(_isPersian ? "در حال آپلود ویدیوی اصلی به سرور..." : "Uploading original raw video to server...");
-
-            var rawUploadProgress = new Progress<(long sent, long total)>(p =>
+            if (_task.RawUploaded)
             {
-                var pct = p.total > 0 ? Math.Clamp((double)p.sent / p.total * 100, 0, 100) : 0;
-                SetStepStatus(1, StepState.Running, pct);
+                SetStepStatus(1, StepState.Completed, 100);
+                AddActivityLog(_isPersian ? "فایل اصلی از قبل روی هاست ذخیره‌سازی موجود است (مرحله آپلود رد شد)" : "Source video already exists on storage (upload skipped)", LogType.Success);
+            }
+            else
+            {
+                SetStepStatus(1, StepState.Running, 0);
+                SetActiveActivityLog(_isPersian ? "در حال آپلود ویدیوی اصلی به سرور..." : "Uploading original raw video to server...");
 
-                var overall = pct * 0.3;
-                SetStatusBadge(_isPersian ? $"پردازش فعال • {FormatPercent((int)Math.Round(overall))} تکمیل شده" : $"Processing Active • {Math.Round(overall)}% Completed", true);
-                UpdateThumbProgressArc(overall);
-
-                if (_currentActiveLogText != null)
+                var rawUploadProgress = new Progress<(long sent, long total)>(p =>
                 {
-                    _currentActiveLogText.Text = _isPersian
-                        ? $"{DateTime.Now:HH:mm} - در حال آپلود فایل اصلی ({FormatPercent((int)Math.Round(pct))})..."
-                        : $"{DateTime.Now:HH:mm} - Uploading original video ({Math.Round(pct)}%)...";
-                }
-            });
+                    var pct = p.total > 0 ? Math.Clamp((double)p.sent / p.total * 100, 0, 100) : 0;
+                    SetStepStatus(1, StepState.Running, pct);
 
-            await client.UploadRawAsync(_task, localVideoPath, rawUploadProgress, ct);
-            SetStepStatus(1, StepState.Completed, 100);
-            AddActivityLog(_isPersian ? "آپلود ویدیوی اصلی به پایان رسید" : "Original video upload completed", LogType.Success);
+                    var overall = pct * 0.3;
+                    SetStatusBadge(_isPersian ? $"پردازش فعال • {FormatPercent((int)Math.Round(overall))} تکمیل شده" : $"Processing Active • {Math.Round(overall)}% Completed", true);
+                    UpdateThumbProgressArc(overall);
+
+                    if (_currentActiveLogText != null)
+                    {
+                        _currentActiveLogText.Text = _isPersian
+                            ? $"{DateTime.Now:HH:mm} - در حال آپلود فایل اصلی ({FormatPercent((int)Math.Round(pct))})..."
+                            : $"{DateTime.Now:HH:mm} - Uploading original video ({Math.Round(pct)}%)...";
+                    }
+                });
+
+                await client.UploadRawAsync(_task, localVideoPath, rawUploadProgress, ct);
+                SetStepStatus(1, StepState.Completed, 100);
+                AddActivityLog(_isPersian ? "آپلود ویدیوی اصلی به پایان رسید" : "Original video upload completed", LogType.Success);
+            }
 
             // Download watermark image if needed
             string? wmImage = null;
@@ -2771,6 +2779,31 @@ public partial class MainWindow : Window
             .Replace('7', '۷')
             .Replace('8', '۸')
             .Replace('9', '۹');
+    }
+
+    protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+    {
+        if (_busy && _task != null)
+        {
+            try
+            {
+                _cts?.Cancel();
+                using var client = new BackendClient(_apiHint);
+                Task.Run(async () =>
+                {
+                    try
+                    {
+                        await client.FailAsync(_task, _isPersian
+                            ? "پردازش توسط کاربر لغو شد (بسته شدن نرم‌افزار)."
+                            : "Processing cancelled by user (application closed).");
+                    }
+                    catch { }
+                }).Wait(2500);
+            }
+            catch { }
+        }
+
+        base.OnClosing(e);
     }
 
     private enum LogType

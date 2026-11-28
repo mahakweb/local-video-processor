@@ -11,6 +11,14 @@ public sealed class TaskPayload
     [JsonPropertyName("access_token")] public string AccessToken { get; set; } = "";
     [JsonPropertyName("api_base_url")] public string ApiBaseUrl { get; set; } = "";
     [JsonPropertyName("source_url")] public string SourceUrl { get; set; } = "";
+    [JsonPropertyName("direct_raw_url")] public string? DirectRawUrl { get; set; }
+    [JsonPropertyName("direct_raw_target")] public string? DirectRawTarget { get; set; }
+    [JsonPropertyName("direct_raw_ts")] public string? DirectRawTs { get; set; }
+    [JsonPropertyName("direct_raw_sig")] public string? DirectRawSig { get; set; }
+    [JsonPropertyName("direct_bundle_url")] public string? DirectBundleUrl { get; set; }
+    [JsonPropertyName("direct_bundle_target")] public string? DirectBundleTarget { get; set; }
+    [JsonPropertyName("direct_bundle_ts")] public string? DirectBundleTs { get; set; }
+    [JsonPropertyName("direct_bundle_sig")] public string? DirectBundleSig { get; set; }
     [JsonPropertyName("raw_start_url")] public string RawStartUrl { get; set; } = "";
     [JsonPropertyName("raw_chunk_url")] public string RawChunkUrl { get; set; } = "";
     [JsonPropertyName("raw_complete_url")] public string RawCompleteUrl { get; set; } = "";
@@ -27,6 +35,8 @@ public sealed class TaskPayload
     [JsonPropertyName("watermark")] public WatermarkInfo Watermark { get; set; } = new();
     [JsonPropertyName("watermark_image_url")] public string? WatermarkImageUrl { get; set; }
     [JsonPropertyName("thumbnails_enabled")] public bool ThumbnailsEnabled { get; set; }
+    [JsonPropertyName("raw_uploaded")] public bool RawUploaded { get; set; }
+    [JsonPropertyName("is_reprocess")] public bool IsReprocess { get; set; }
     [JsonPropertyName("hls_segment_length")] public int HlsSegmentLength { get; set; } = 8;
     [JsonPropertyName("ffmpeg")] public FfmpegProfile Ffmpeg { get; set; } = new();
 }
