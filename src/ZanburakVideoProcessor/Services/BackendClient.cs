@@ -238,11 +238,12 @@ public sealed class BackendClient : IDisposable
         TaskPayload task,
         string filePath,
         IProgress<(long sent, long total)> progress,
-        CancellationToken ct)
+        CancellationToken ct,
+        int duration = 0)
     {
         if (!string.IsNullOrWhiteSpace(task.DirectRawUrl) && !string.IsNullOrWhiteSpace(task.DirectRawTarget))
         {
-            await UploadRawDirectAsync(task, filePath, progress, ct);
+            await UploadRawDirectAsync(task, filePath, progress, ct, duration);
             return;
         }
 
@@ -358,6 +359,7 @@ public sealed class BackendClient : IDisposable
                 {
                     ["upload_token"] = uploadToken,
                     ["total_chunks"] = totalChunks,
+                    ["duration"] = duration,
                 };
                 doneReq.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
                 doneReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", task.AccessToken);
@@ -394,11 +396,12 @@ public sealed class BackendClient : IDisposable
         TaskPayload task,
         string zipPath,
         IProgress<(long sent, long total)> progress,
-        CancellationToken ct)
+        CancellationToken ct,
+        int duration = 0)
     {
         if (!string.IsNullOrWhiteSpace(task.DirectBundleUrl) && !string.IsNullOrWhiteSpace(task.DirectBundleTarget))
         {
-            await UploadBundleDirectAsync(task, zipPath, progress, ct);
+            await UploadBundleDirectAsync(task, zipPath, progress, ct, duration);
             return;
         }
 
@@ -505,7 +508,8 @@ public sealed class BackendClient : IDisposable
         TaskPayload task,
         string filePath,
         IProgress<(long sent, long total)> progress,
-        CancellationToken ct)
+        CancellationToken ct,
+        int duration = 0)
     {
         const int chunkSize = 8 * 1024 * 1024;
         var info = new FileInfo(filePath);
@@ -591,6 +595,7 @@ public sealed class BackendClient : IDisposable
                 {
                     ["direct"] = true,
                     ["size"] = info.Length,
+                    ["duration"] = duration,
                 };
                 doneReq.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
                 doneReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", task.AccessToken);
@@ -627,7 +632,8 @@ public sealed class BackendClient : IDisposable
         TaskPayload task,
         string zipPath,
         IProgress<(long sent, long total)> progress,
-        CancellationToken ct)
+        CancellationToken ct,
+        int duration = 0)
     {
         const int chunkSize = 8 * 1024 * 1024;
         var info = new FileInfo(zipPath);
@@ -713,6 +719,11 @@ public sealed class BackendClient : IDisposable
                 {
                     ["direct"] = true,
                     ["complete"] = true,
+                    ["duration"] = duration,
+                    ["manifest"] = new Dictionary<string, object>
+                    {
+                        ["duration"] = duration,
+                    },
                 };
                 doneReq.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
                 doneReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", task.AccessToken);

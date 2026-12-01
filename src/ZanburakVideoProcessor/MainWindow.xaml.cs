@@ -2010,7 +2010,8 @@ public partial class MainWindow : Window
                     }
                 });
 
-                await client.UploadRawAsync(_task, localVideoPath, rawUploadProgress, ct);
+                var rawDuration = probe.Duration > 0 ? probe.Duration : _task.Raw.Duration;
+                await client.UploadRawAsync(_task, localVideoPath, rawUploadProgress, ct, rawDuration);
                 SetStepStatus(1, StepState.Completed, 100);
                 AddActivityLog(_isPersian ? "آپلود ویدیوی اصلی به پایان رسید" : "Original video upload completed", LogType.Success);
             }
@@ -2087,7 +2088,7 @@ public partial class MainWindow : Window
                 UpdateThumbProgressArc(overall);
             });
 
-            await client.UploadBundleAsync(_task, zip, bundleUploadProgress, ct);
+            await client.UploadBundleAsync(_task, zip, bundleUploadProgress, ct, duration);
             SetStepStatus(3, StepState.Completed, 100);
 
             _isCompleted = true;
